@@ -1230,6 +1230,8 @@
     "show_help": "Help",
     "about": "About Trilium Notes",
     "logout": "Log out",
+    "account": "Account and security",
+    "organization_admin": "Organization admin",
     "show-cheatsheet": "Keyboard shortcuts",
     "toggle-zen-mode": "Zen mode",
     "new-version-available": "New update available",

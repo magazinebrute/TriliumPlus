@@ -1,0 +1,26 @@
+{
+  "name": "@triliumplus/gateway",
+  "version": "0.1.0",
+  "description": "TriliumPlus sign-in gateway: organization users, 2FA and one Trilium instance per user",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "dev": "node --watch src/main.ts",
+    "test": "vitest",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0",
+    "express": "5.3.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "9.6.0",
+    "@types/express": "5.0.6",
+    "vitest": "5.1.1"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

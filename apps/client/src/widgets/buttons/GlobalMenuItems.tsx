@@ -167,9 +167,16 @@ function AdvancedMenu() {
     );
 }
 
+/** TriliumPlus: the account and admin pages live on the sign-in gateway, outside Trilium. */
+function openGatewayPage(path: "/plus/account" | "/plus/admin") {
+    window.location.assign(path);
+}
+
 function BrowserOnlyOptions() {
     return <>
         <FormDropdownDivider />
+        <FormListItem icon="bx bx-user-circle" onClick={() => openGatewayPage("/plus/account")}>{t("global_menu.account")}</FormListItem>
+        <FormListItem icon="bx bx-group" onClick={() => openGatewayPage("/plus/admin")}>{t("global_menu.organization_admin")}</FormListItem>
         <MenuItem command="logout" icon="bx bx-log-out" text={t("global_menu.logout")} />
     </>;
 }

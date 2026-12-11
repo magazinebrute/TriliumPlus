@@ -14,6 +14,8 @@
     "server:build": "pnpm run --filter server build",
     "server:coverage": "pnpm run --filter server test --coverage",
     "server:start": "pnpm run --filter server dev",
+    "gateway:start": "pnpm run --filter @triliumplus/gateway start",
+    "gateway:test": "pnpm run --filter @triliumplus/gateway test",
     "server:start-alt": "pnpm run --filter server dev-alt",
     "server:start-prod": "pnpm run --filter server start-prod",
     "desktop:start": "pnpm run --filter desktop dev",
