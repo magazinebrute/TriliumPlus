@@ -7,54 +7,18 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { createGateway, type Gateway } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
+import { Client } from "./helpers.ts";
 
 const FAKE_TRILIUM = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-trilium.mjs");
 const OWNER = { name: "Olivia Owner", email: "owner@example.org", password: "correct-horse-battery" };
-
-class Client {
-    cookies = new Map<string, string>();
-    readonly base: string;
-    constructor(base: string) {
-        this.base = base;
-    }
-
-    async request(urlPath: string, init: RequestInit & { form?: Record<string, string> } = {}) {
-        const headers = new Headers(init.headers);
-        if (this.cookies.size) headers.set("cookie", [...this.cookies].map(([k, v]) => `${k}=${v}`).join("; "));
-        let body = init.body;
-        if (init.form) {
-            headers.set("content-type", "application/x-www-form-urlencoded");
-            body = new URLSearchParams(init.form).toString();
-        }
-        const res = await fetch(this.base + urlPath, { ...init, headers, body, redirect: "manual" });
-        for (const cookie of res.headers.getSetCookie()) {
-            const [pair, ...attrs] = cookie.split(";");
-            const [name, value] = [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)];
-            const expired = attrs.some((a) => /expires=thu, 01 jan 1970/i.test(a.trim()) || /max-age=0/i.test(a.trim()));
-            if (expired || value === "") this.cookies.delete(name);
-            else this.cookies.set(name, value);
-        }
-        return res;
-    }
-
-    get(urlPath: string, accept = "text/html") {
-        return this.request(urlPath, { headers: { accept } });
-    }
-
-    /** Opens a page, reads its form token, then posts the form with it. */
-    async submit(pagePath: string, action: string, form: Record<string, string>) {
-        const page = await (await this.get(pagePath)).text();
-        const csrf = /name="_csrf" value="([^"]+)"/.exec(page)?.[1] ?? "";
-        return this.request(action, { method: "POST", form: { _csrf: csrf, ...form } });
-    }
-}
 
 let dataDir: string;
 let gateway: Gateway;
 let base: string;
 
 async function startGateway(env: Record<string, string> = {}) {
-    gateway = createGateway(loadConfig({ DATA_DIR: dataDir, TRILIUM_SERVER_MAIN: FAKE_TRILIUM, INSTANCE_START_TIMEOUT: "20", ...env }));
+    // These tests cover sign-in without a second factor; mfa.spec.ts covers the default policy.
+    gateway = createGateway(loadConfig({ DATA_DIR: dataDir, TRILIUM_SERVER_MAIN: FAKE_TRILIUM, INSTANCE_START_TIMEOUT: "20", ...env }), { env: { MFA_POLICY: "optional" } });
     await new Promise<void>((resolve) => gateway.server.listen(0, "127.0.0.1", resolve));
     const address = gateway.server.address() as net.AddressInfo;
     base = `http://127.0.0.1:${address.port}`;

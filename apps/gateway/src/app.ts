@@ -6,17 +6,30 @@ import path from "node:path";
 import type { Duplex } from "node:stream";
 
 import type { GatewayConfig } from "./config.ts";
-import { GatewayDb, hashToken, type Role, type Session, type User } from "./db.ts";
+import { GatewayDb, hashToken, type Role, type Session, type SessionStage, type User } from "./db.ts";
 import { InstanceManager } from "./instances.ts";
+import { Mailer, SMTP_ENV, type SendMail, sendWithNodemailer, type SmtpField } from "./mailer.ts";
 import { hashPassword, passwordProblem, verifyPassword } from "./passwords.ts";
 import { proxyHttp, proxyUpgrade } from "./proxy.ts";
 import { RateLimiter } from "./rate_limit.ts";
+import { SecretBox } from "./secrets.ts";
+import { matchTotp, newRecoveryCodes, newTotpSecret, normalizeRecoveryCode, qrSvg, sixDigitCode } from "./totp.ts";
 import { NoteStatsReader, UsageTracker } from "./usage.ts";
 import * as views from "./views.ts";
 
 const SESSION_COOKIE = "tplus_sid";
 const PRE_COOKIE = "tplus_pre";
+const DEVICE_COOKIE = "tplus_dev";
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** A session waiting on a second factor or on setting one up. */
+const PENDING_MAX_AGE_MS = 15 * 60 * 1000;
+const DEVICE_MAX_AGE_MS = 400 * 24 * 60 * 60 * 1000;
+const TRUST_DEVICE_MS = 30 * 24 * 60 * 60 * 1000;
+const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
+const EMAIL_CODE_GAP_MS = 60 * 1000;
+const EMAIL_CODES_PER_HOUR = 5;
+const EMAIL_CODE_TRIES = 5;
+const MFA_FAILURES_ALLOWED = 5;
 const INVITE_TTL_MS = 72 * 60 * 60 * 1000;
 const RESET_TTL_MS = 24 * 60 * 60 * 1000;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -47,6 +60,14 @@ interface Locals {
     user?: User;
     session?: Session;
     sessionToken?: string;
+    /** The session's stage, or "enroll" for a full session whose owner must still set up a second factor. */
+    stage?: SessionStage;
+}
+
+export interface GatewayDeps {
+    /** Replaces the SMTP transport, for tests. */
+    sendMail?: SendMail;
+    env?: NodeJS.ProcessEnv;
 }
 
 type Req = Request & { plus?: Locals };
@@ -57,6 +78,8 @@ export interface Gateway {
     db: GatewayDb;
     instances: InstanceManager;
     usage: UsageTracker;
+    mailer: Mailer;
+    box: SecretBox;
     close(): Promise<void>;
 }
 
@@ -88,8 +111,11 @@ function field(req: Request, name: string): string {
     return typeof value === "string" ? value : "";
 }
 
-export function createGateway(config: GatewayConfig): Gateway {
+export function createGateway(config: GatewayConfig, deps: GatewayDeps = {}): Gateway {
+    const env = deps.env ?? process.env;
     const db = new GatewayDb(config.dataDir);
+    const box = SecretBox.load(config.dataDir, env.SECRET_KEY);
+    const mailer = new Mailer(db, box, env, deps.sendMail ?? sendWithNodemailer);
     const instances = new InstanceManager({
         dataDir: config.dataDir,
         triliumMain: config.triliumMain,
@@ -112,15 +138,42 @@ export function createGateway(config: GatewayConfig): Gateway {
 
     const baseUrl = (req: Request) => config.publicUrl ?? `${req.protocol}://${req.get("host")}`;
 
-    function loadSession(cookieHeader: string | undefined): Locals {
+    const policyFromEnv = () => ["all", "admins", "optional"].includes(env.MFA_POLICY?.trim() ?? "");
+    function policy(): views.MfaPolicy {
+        const value = policyFromEnv() ? env.MFA_POLICY!.trim() : db.getSetting("mfa.policy");
+        return value === "admins" || value === "optional" ? value : "all";
+    }
+    const mfaRequired = (user: User) => policy() === "all" || (policy() === "admins" && user.role !== "member");
+
+    function methods(user: User) {
+        const mfa = db.getMfa(user.id);
+        return { mfa, hasTotp: !!mfa.totp_secret, hasEmail: !!mfa.email_enabled_at };
+    }
+    const enrolled = (user: User) => { const m = methods(user); return m.hasTotp || m.hasEmail; };
+
+    /** Reads the session cookie; returns nothing unless the session's stage is one of `allowed`. */
+    function loadSession(cookieHeader: string | undefined, allowed: SessionStage[] = ["full"]): Locals {
         const token = parseCookies(cookieHeader)[SESSION_COOKIE];
         if (!token) return {};
         const session = db.getSession(token);
-        if (!session || session.stage !== "full") return {};
+        if (!session) return {};
         const user = db.getUser(session.user_id);
         if (!user || user.status !== "active") return {};
+        const stage: SessionStage = session.stage === "full" && mfaRequired(user) && !enrolled(user) ? "enroll" : session.stage;
+        if (!allowed.includes(stage)) return { stage };
         if (Date.now() - session.last_seen_at > 60_000) db.touchSession(session.id_hash);
-        return { user, session, sessionToken: token };
+        return { user, session, sessionToken: token, stage };
+    }
+
+    /** Where a session that is part-way through signing in goes next. */
+    function pendingPath(stage: SessionStage | undefined): string | undefined {
+        return stage === "mfa" ? "/plus/2fa" : stage === "enroll" ? "/plus/2fa/setup" : undefined;
+    }
+
+    function notify(user: Pick<User, "email" | "name">, subject: string, text: string) {
+        if (!mailer.configured()) return;
+        mailer.sendMail({ to: user.email, subject: `TriliumPlus: ${subject}`, text: `Hi ${user.name},\n\n${text}\n\nIf this wasn't you, change your password and tell an administrator.\n` })
+            .catch((error: unknown) => console.error("[gateway] could not send security email:", error));
     }
 
     function preToken(req: Request, res: Response): string {
@@ -136,17 +189,61 @@ export function createGateway(config: GatewayConfig): Gateway {
         return !!expected && safeEqual(field(req, "_csrf"), expected);
     }
 
-    function startSession(req: Request, res: Response, user: User) {
-        const { token } = db.createSession(user.id, SESSION_MAX_AGE_MS, req.ip ?? null, req.get("user-agent") ?? null);
-        res.cookie(SESSION_COOKIE, token, { ...cookieOptions, maxAge: SESSION_MAX_AGE_MS });
-        res.clearCookie(PRE_COOKIE, cookieOptions);
+    function setSessionCookie(res: Response, token: string, stage: SessionStage) {
+        res.cookie(SESSION_COOKIE, token, { ...cookieOptions, maxAge: stage === "full" ? SESSION_MAX_AGE_MS : PENDING_MAX_AGE_MS });
+    }
+
+    /** Called once every sign-in step is done: records the browser, the sign-in and warms up the notes. */
+    function signedIn(req: Request, res: Response, user: User, how: string): string {
+        const firstSignIn = user.last_login_at === null;
+        const device = db.seeDevice(parseCookies(req.headers.cookie)[DEVICE_COOKIE], user.id, req.get("user-agent") ?? null);
+        res.cookie(DEVICE_COOKIE, device.token, { ...cookieOptions, maxAge: DEVICE_MAX_AGE_MS });
         db.markLogin(user.id);
+        db.audit("sign-in", user, user, req.ip ?? null, how);
+        if (device.isNew && !firstSignIn) {
+            notify(user, "new sign-in", `Your account was signed in from a new browser (${req.get("user-agent") ?? "unknown"}) at IP address ${req.ip ?? "unknown"} on ${new Date().toUTCString()}.`);
+        }
         // Warm up the user's notes while the browser follows the redirect.
         instances.ensure(user.id).catch((error: unknown) => console.error(`[gateway] could not start notes for user ${user.id}:`, error));
+        return device.token;
+    }
+
+    /**
+     * Starts a session after a password (or invite, or setup) check. Returns where to send the browser:
+     * the second-factor page, the set-up page, or `next` when nothing else is due.
+     */
+    function startSession(req: Request, res: Response, user: User, next: string, how: string): string {
+        res.clearCookie(PRE_COOKIE, cookieOptions);
+        let stage: SessionStage = "full";
+        if (enrolled(user)) {
+            if (!db.isTrustedDevice(parseCookies(req.headers.cookie)[DEVICE_COOKIE], user.id)) stage = "mfa";
+        } else if (mfaRequired(user)) {
+            stage = "enroll";
+        }
+        const { token } = db.createSession(user.id, stage === "full" ? SESSION_MAX_AGE_MS : PENDING_MAX_AGE_MS, req.ip ?? null, req.get("user-agent") ?? null, stage);
+        setSessionCookie(res, token, stage);
+        if (stage === "full") {
+            signedIn(req, res, user, enrolled(user) ? `${how}, remembered browser` : how);
+            return next;
+        }
+        db.audit(stage === "mfa" ? "password-accepted" : "2fa-setup-required", user, user, req.ip ?? null, how);
+        const target = stage === "mfa" ? "/plus/2fa" : "/plus/2fa/setup";
+        return next === "/" ? target : `${target}?next=${encodeURIComponent(next)}`;
+    }
+
+    /** Swaps a pending session for a full one with a new token. */
+    function completeSession(req: Request, res: Response, locals: Locals, how: string): string | undefined {
+        const promoted = db.promoteSession(locals.session!.id_hash, "full", SESSION_MAX_AGE_MS);
+        if (!promoted) return undefined;
+        setSessionCookie(res, promoted.token, "full");
+        locals.session = promoted.session;
+        locals.sessionToken = promoted.token;
+        locals.stage = "full";
+        return signedIn(req, res, locals.user!, how);
     }
 
     function endSession(req: Request, res: Response) {
-        const locals = loadSession(req.headers.cookie);
+        const locals = loadSession(req.headers.cookie, ["full", "mfa", "enroll"]);
         if (locals.session) {
             db.deleteSessionByHash(locals.session.id_hash);
             db.audit("sign-out", locals.user!, locals.user!, req.ip ?? null);
@@ -157,10 +254,28 @@ export function createGateway(config: GatewayConfig): Gateway {
 
     const me = (req: Req): views.PageUser => ({ user: req.plus!.user!, csrf: req.plus!.session!.csrf });
 
+    function requireStage(allowed: SessionStage[]) {
+        return (req: Req, res: Response, next: NextFunction) => {
+            const locals = loadSession(req.headers.cookie, allowed);
+            if (!locals.user) {
+                const pending = pendingPath(locals.stage);
+                res.redirect(303, pending ?? `/plus/login?next=${encodeURIComponent(req.originalUrl)}`);
+                return;
+            }
+            req.plus = locals;
+            if (req.method === "POST" && !safeEqual(field(req, "_csrf"), locals.session!.csrf)) {
+                res.status(403).send(views.messagePage("Form expired", "That form was out of date. Go back, reload the page and try again."));
+                return;
+            }
+            next();
+        };
+    }
+
     function requireUser(req: Req, res: Response, next: NextFunction) {
         const locals = loadSession(req.headers.cookie);
         if (!locals.user) {
-            res.redirect(303, `/plus/login?next=${encodeURIComponent(req.originalUrl)}`);
+            const pending = pendingPath(locals.stage);
+            res.redirect(303, pending ?? `/plus/login?next=${encodeURIComponent(req.originalUrl)}`);
             return;
         }
         req.plus = locals;
@@ -219,15 +334,19 @@ export function createGateway(config: GatewayConfig): Gateway {
         const owner = db.db.transaction(() => db.countUsers() === 0 ? db.createUser(email, name, "owner", hash) : undefined)();
         if (!owner) return res.redirect(303, "/plus/login");
         db.audit("owner-created", owner, owner, req.ip ?? null);
-        startSession(req, res, owner);
-        res.redirect(303, "/plus/admin");
+        res.redirect(303, startSession(req, res, owner, "/plus/admin", "first-run setup"));
     });
 
     // Sign in and out.
 
     plus.get("/login", (req, res) => {
         if (db.countUsers() === 0) return res.redirect(303, "/plus/setup");
-        if (loadSession(req.headers.cookie).user) return res.redirect(303, safeNext(req.query.next));
+        const current = loadSession(req.headers.cookie);
+        if (current.user) return res.redirect(303, safeNext(req.query.next));
+        if (pendingPath(current.stage)) {
+            // A half-finished sign-in is dropped when the person comes back to the sign-in page.
+            endSession(req, res);
+        }
         const info = req.query.reset === "1" ? "Password changed. Sign in with your new password." : undefined;
         res.send(views.loginPage(preToken(req, res), safeNext(req.query.next), undefined, undefined, info));
     });
@@ -250,9 +369,7 @@ export function createGateway(config: GatewayConfig): Gateway {
             return fail(401, "That email and password don't match an active account.");
         }
         loginLimiter.succeed(email);
-        db.audit("sign-in", user, user, ip);
-        startSession(req, res, user);
-        res.redirect(303, next);
+        res.redirect(303, startSession(req, res, user, next, "password"));
     });
 
     plus.post("/logout", (req, res) => {
@@ -292,8 +409,7 @@ export function createGateway(config: GatewayConfig): Gateway {
                 })();
                 if (!user) return res.status(409).send(views.messagePage("Already used", "This invite was already used, or that email already has an account."));
                 db.audit("invite-accepted", user, user, req.ip ?? null);
-                startSession(req, res, user);
-                return res.redirect(303, "/");
+                return res.redirect(303, startSession(req, res, user, "/", "invite"));
             }
 
             const user = token.user_id !== null ? db.getUser(token.user_id) : undefined;
@@ -301,21 +417,233 @@ export function createGateway(config: GatewayConfig): Gateway {
             db.setPasswordHash(user.id, hash);
             db.deleteSessionsForUser(user.id);
             db.audit("password-reset-completed", user, user, req.ip ?? null);
+            notify(user, "password changed", "Your password was changed with a reset link.");
             res.redirect(303, "/plus/login?reset=1");
         });
     }
 
+
+    // Second factor: the challenge after a password, and setting methods up.
+
+    function mfaSummary(user: User): views.MfaSummary {
+        const m = methods(user);
+        return {
+            hasTotp: m.hasTotp, hasEmail: m.hasEmail, emailReady: mailer.configured(),
+            recoveryLeft: db.recoveryCodesLeft(user.id), trustedDevices: db.countTrustedDevices(user.id), required: mfaRequired(user)
+        };
+    }
+
+    /** Emails a sign-in code tied to this session. Returns an error message, or undefined once sent. */
+    async function sendEmailCode(req: Req, purpose: "sign-in" | "enroll"): Promise<string | undefined> {
+        const { user, session } = req.plus!;
+        if (!mailer.configured()) return "Email isn't set up on this server.";
+        const last = db.getEmailCode(session!.id_hash, purpose);
+        if (last && Date.now() - last.created_at < EMAIL_CODE_GAP_MS) return "A code was just sent. Wait a minute before asking for another.";
+        if (db.emailCodesSentSince(user!.id, Date.now() - 60 * 60_000) >= EMAIL_CODES_PER_HOUR) return "Too many codes were sent in the last hour. Use another method or try again later.";
+        const code = sixDigitCode();
+        db.setEmailCode(session!.id_hash, purpose, user!.id, hashToken(code), EMAIL_CODE_TTL_MS);
+        try {
+            await mailer.sendMail({
+                to: user!.email,
+                subject: `TriliumPlus code: ${code}`,
+                text: `Hi ${user!.name},\n\nYour TriliumPlus ${purpose === "sign-in" ? "sign-in" : "confirmation"} code is ${code}. It works for 10 minutes.\n\nIf you didn't try to sign in, someone may know your password: change it and tell an administrator.\n`
+            });
+        } catch (error) {
+            db.deleteEmailCode(session!.id_hash, purpose);
+            console.error("[gateway] could not send code:", error);
+            db.audit("email-failed", user!, user!, req.ip ?? null, error instanceof Error ? error.message.slice(0, 200) : "send failed");
+            return "The email couldn't be sent. Try again, or use another method.";
+        }
+        db.audit("email-code-sent", user!, user!, req.ip ?? null, purpose);
+        return undefined;
+    }
+
+    function checkEmailCode(sessionHash: string, purpose: string, code: string): boolean {
+        const stored = db.getEmailCode(sessionHash, purpose);
+        if (!stored || stored.expires_at <= Date.now() || stored.attempts >= EMAIL_CODE_TRIES) return false;
+        db.countEmailCodeAttempt(sessionHash, purpose);
+        const ok = /^\d{6}$/.test(code.trim()) && safeEqual(hashToken(code.trim()), stored.code_hash);
+        if (ok) db.deleteEmailCode(sessionHash, purpose);
+        return ok;
+    }
+
+    const challengeView = (req: Req, extra: Partial<views.ChallengeView> = {}): views.ChallengeView => {
+        const user = req.plus!.user!;
+        const m = methods(user);
+        return {
+            csrf: req.plus!.session!.csrf, email: user.email, next: safeNext(req.query.next ?? field(req, "next")),
+            hasTotp: m.hasTotp, hasEmail: m.hasEmail, emailReady: mailer.configured(),
+            emailSent: !!db.getEmailCode(req.plus!.session!.id_hash, "sign-in"), ...extra
+        };
+    };
+
+    plus.get("/2fa", requireStage(["mfa"]), (req: Req, res) => {
+        res.send(views.challengePage(challengeView(req)));
+    });
+
+    plus.post("/2fa/email", requireStage(["mfa"]), async (req: Req, res) => {
+        if (!methods(req.plus!.user!).hasEmail) return res.status(400).send(views.challengePage(challengeView(req, { error: "Email codes aren't turned on for your account." })));
+        const error = await sendEmailCode(req, "sign-in");
+        res.status(error ? 429 : 200).send(views.challengePage(challengeView(req, { error, emailSent: !error || undefined })));
+    });
+
+    plus.post("/2fa", requireStage(["mfa"]), async (req: Req, res) => {
+        const locals = req.plus!;
+        const user = locals.user!;
+        const { mfa, hasTotp, hasEmail } = methods(user);
+        const method = field(req, "method"), code = field(req, "code");
+        const next = safeNext(field(req, "next"));
+        let how: string | undefined;
+
+        if (method === "totp" && hasTotp) {
+            const step = matchTotp(box.open(mfa.totp_secret!), code, mfa.totp_last_step);
+            if (step !== null && db.useTotpStep(user.id, step)) how = "authenticator app";
+        } else if (method === "email" && hasEmail) {
+            if (checkEmailCode(locals.session!.id_hash, "sign-in", code)) how = "email code";
+        } else if (method === "recovery") {
+            if (db.useRecoveryCode(user.id, hashToken(normalizeRecoveryCode(code)))) how = "recovery code";
+        }
+
+        if (!how) {
+            const failures = db.countMfaFailure(locals.session!.id_hash);
+            db.audit("2fa-failed", user, user, req.ip ?? null, method);
+            if (failures >= MFA_FAILURES_ALLOWED) {
+                endSession(req, res);
+                loginLimiter.fail(req.ip ?? "", user.email);
+                return res.status(429).send(views.messagePage("Too many tries", "That was too many wrong codes. Sign in again to get a fresh start."));
+            }
+            return res.status(401).send(views.challengePage(challengeView(req, { error: "That code didn't work. Check it and try again." })));
+        }
+
+        const deviceToken = completeSession(req, res, locals, how);
+        if (deviceToken && field(req, "remember") === "1") db.trustDevice(deviceToken, user.id, Date.now() + TRUST_DEVICE_MS);
+        if (how === "recovery code") {
+            const left = db.recoveryCodesLeft(user.id);
+            notify(user, "recovery code used", `A recovery code was used to sign in. ${left} codes are left.`);
+            return res.redirect(303, `/plus/account?ok=recovery&left=${left}`);
+        }
+        res.redirect(303, next);
+    });
+
+    function enrollView(req: Req, extra: Partial<views.EnrollView> = {}): views.EnrollView {
+        const locals = req.plus!;
+        const user = locals.user!;
+        let sealed = db.getPendingTotp(locals.session!.id_hash);
+        if (!sealed) {
+            const host = (config.publicUrl ? new URL(config.publicUrl).host : req.get("host")) ?? "TriliumPlus";
+            sealed = box.seal(newTotpSecret(`TriliumPlus (${host})`, user.email).url);
+            db.setPendingTotp(locals.session!.id_hash, sealed);
+        }
+        const url = box.open(sealed);
+        const secret = new URL(url).searchParams.get("secret") ?? "";
+        const m = methods(user);
+        return {
+            csrf: locals.session!.csrf, email: user.email, required: mfaRequired(user) && !enrolled(user),
+            totpQr: qrSvg(url), totpSecret: secret, emailReady: mailer.configured(),
+            emailSent: !!db.getEmailCode(locals.session!.id_hash, "enroll"), hasTotp: m.hasTotp, hasEmail: m.hasEmail, next: safeNext(req.query.next),
+            me: locals.stage === "full" ? me(req) : undefined, ...extra
+        };
+    }
+
+    /** After a method is turned on: finish a pending sign-in and show recovery codes if the account has none. */
+    function enrolledResponse(req: Req, res: Response, what: string) {
+        const locals = req.plus!;
+        const user = locals.user!;
+        db.audit("2fa-enabled", user, user, req.ip ?? null, what);
+        notify(user, "two-step sign-in changed", `${what} was turned on for your account.`);
+        if (locals.stage !== "full") completeSession(req, res, locals, `set up ${what}`);
+        const next = safeNext(req.query.next);
+        if (db.recoveryCodesLeft(user.id) > 0) return res.redirect(303, locals.stage === "full" && next === "/" ? "/plus/account?ok=2fa" : next);
+        const codes = newRecoveryCodes();
+        db.replaceRecoveryCodes(user.id, codes.map((c) => hashToken(normalizeRecoveryCode(c))));
+        res.send(views.recoveryCodesPage(codes, next === "/" ? "/" : next, locals.stage === "full" ? me(req) : undefined));
+    }
+
+    plus.get("/2fa/setup", requireStage(["enroll", "full"]), (req: Req, res) => {
+        res.send(views.enrollPage(enrollView(req)));
+    });
+
+    plus.post("/2fa/setup/totp", requireStage(["enroll", "full"]), (req: Req, res) => {
+        const locals = req.plus!;
+        const sealed = db.getPendingTotp(locals.session!.id_hash);
+        const secret = sealed ? new URL(box.open(sealed)).searchParams.get("secret") : null;
+        const step = secret ? matchTotp(secret, field(req, "code"), null) : null;
+        if (!secret || step === null) {
+            return res.status(400).send(views.enrollPage(enrollView(req, { error: "That code didn't match. Check the time on your phone is right, then try the newest code." })));
+        }
+        db.setTotp(locals.user!.id, box.seal(secret), step);
+        db.deletePendingTotp(locals.session!.id_hash);
+        enrolledResponse(req, res, "Authenticator app");
+    });
+
+    plus.post("/2fa/setup/email/send", requireStage(["enroll", "full"]), async (req: Req, res) => {
+        const error = await sendEmailCode(req, "enroll");
+        res.status(error ? 429 : 200).send(views.enrollPage(enrollView(req, { error, emailSent: !error || undefined })));
+    });
+
+    plus.post("/2fa/setup/email", requireStage(["enroll", "full"]), (req: Req, res) => {
+        if (!checkEmailCode(req.plus!.session!.id_hash, "enroll", field(req, "code"))) {
+            return res.status(400).send(views.enrollPage(enrollView(req, { error: "That code didn't work. Send a new one and try again." })));
+        }
+        db.setEmailMfa(req.plus!.user!.id, true);
+        enrolledResponse(req, res, "Email codes");
+    });
+
+    plus.post("/account/2fa/:what/remove", requireUser, async (req: Req, res) => {
+        const user = req.plus!.user!;
+        const what = String(req.params.what);
+        const summary = mfaSummary(user);
+        const fail = (message: string) => res.status(400).send(views.accountPage(me(req), db.listSessions(user.id), req.plus!.session!.id_hash, summary, { error: message }));
+        if (what !== "totp" && what !== "email") return fail("Unknown method.");
+        if (!(await verifyPassword(field(req, "current"), user.password_hash))) return fail("Your password is not right.");
+        const count = (summary.hasTotp ? 1 : 0) + (summary.hasEmail ? 1 : 0);
+        if (summary.required && count <= 1) return fail("Your organization requires two-step sign-in, so keep at least one method.");
+        if (what === "totp") db.setTotp(user.id, null, null);
+        else db.setEmailMfa(user.id, false);
+        if (count <= 1) db.resetMfa(user.id);
+        const label = what === "totp" ? "Authenticator app" : "Email codes";
+        db.audit("2fa-removed", user, user, req.ip ?? null, label);
+        notify(user, "two-step sign-in changed", `${label} was turned off for your account.`);
+        res.redirect(303, "/plus/account?ok=2fa-removed");
+    });
+
+    plus.post("/account/2fa/recovery", requireUser, (req: Req, res) => {
+        const user = req.plus!.user!;
+        if (!enrolled(user)) return res.redirect(303, "/plus/account");
+        const codes = newRecoveryCodes();
+        db.replaceRecoveryCodes(user.id, codes.map((c) => hashToken(normalizeRecoveryCode(c))));
+        db.audit("recovery-codes-replaced", user, user, req.ip ?? null);
+        notify(user, "new recovery codes", "New recovery codes were made for your account; the old ones no longer work.");
+        res.send(views.recoveryCodesPage(codes, "/plus/account", me(req)));
+    });
+
+    plus.post("/account/2fa/forget-browsers", requireUser, (req: Req, res) => {
+        db.forgetTrustedDevices(req.plus!.user!.id);
+        db.audit("trusted-browsers-forgotten", req.plus!.user!, req.plus!.user!, req.ip ?? null);
+        res.redirect(303, "/plus/account?ok=browsers");
+    });
+
     // The signed-in user's own account.
 
+    const ACCOUNT_MESSAGES: Record<string, string> = {
+        password: "Password changed.",
+        others: "Signed out on your other browsers.",
+        "2fa": "Two-step sign-in is on.",
+        "2fa-removed": "That method was turned off.",
+        browsers: "Every browser will ask for a code next time."
+    };
+
     plus.get("/account", requireUser, (req: Req, res) => {
-        const flash = { ok: req.query.ok === "password" ? "Password changed." : req.query.ok === "others" ? "Signed out on your other browsers." : undefined };
-        res.send(views.accountPage(me(req), db.listSessions(req.plus!.user!.id), req.plus!.session!.id_hash, flash));
+        const ok = req.query.ok === "recovery"
+            ? `You signed in with a recovery code. ${Number(req.query.left) || 0} are left; make new ones below if you're running low.`
+            : ACCOUNT_MESSAGES[String(req.query.ok)];
+        res.send(views.accountPage(me(req), db.listSessions(req.plus!.user!.id), req.plus!.session!.id_hash, mfaSummary(req.plus!.user!), { ok }));
     });
 
     plus.post("/account/password", requireUser, async (req: Req, res) => {
         const user = req.plus!.user!;
         const password = field(req, "password");
-        const fail = (message: string) => res.status(400).send(views.accountPage(me(req), db.listSessions(user.id), req.plus!.session!.id_hash, { error: message }));
+        const fail = (message: string) => res.status(400).send(views.accountPage(me(req), db.listSessions(user.id), req.plus!.session!.id_hash, mfaSummary(user), { error: message }));
         if (!(await verifyPassword(field(req, "current"), user.password_hash))) return fail("Your current password is not right.");
         const problem = passwordProblem(password, user.email);
         if (problem) return fail(problem);
@@ -323,6 +651,7 @@ export function createGateway(config: GatewayConfig): Gateway {
         db.setPasswordHash(user.id, await hashPassword(password));
         db.deleteSessionsForUser(user.id, req.plus!.session!.id_hash);
         db.audit("password-changed", user, user, req.ip ?? null);
+        notify(user, "password changed", "Your password was changed from the account page.");
         res.redirect(303, "/plus/account?ok=password");
     });
 
@@ -336,7 +665,9 @@ export function createGateway(config: GatewayConfig): Gateway {
 
     function adminView(req: Req, flash?: views.AdminView["flash"]): string {
         const running = new Map(instances.status().map((s) => [s.userId, { lastActivity: s.lastActivity }]));
-        return views.adminPage({ me: me(req), users: db.listUsers(), invites: db.listPendingInvites(), running, maxUsers: config.maxUsers, flash });
+        const users = db.listUsers();
+        const mfa = new Map(users.map((u) => { const m = methods(u); return [u.id, { totp: m.hasTotp, email: m.hasEmail }]; }));
+        return views.adminPage({ me: me(req), users, invites: db.listPendingInvites(), running, mfa, maxUsers: config.maxUsers, flash });
     }
 
     plus.get("/admin", requireAdmin, (req: Req, res) => {
@@ -364,7 +695,20 @@ export function createGateway(config: GatewayConfig): Gateway {
         res.send(views.auditPage(me(req), db.listAudit(500)));
     });
 
-    plus.post("/admin/invites", requireAdmin, (req: Req, res) => {
+    /** Sends a one-time link by email when the server can; the admin page shows the link either way. */
+    async function emailLink(req: Req, to: string, subject: string, text: string): Promise<boolean> {
+        if (!mailer.configured()) return false;
+        try {
+            await mailer.sendMail({ to, subject: `TriliumPlus: ${subject}`, text });
+            return true;
+        } catch (error) {
+            console.error("[gateway] could not email link:", error);
+            db.audit("email-failed", req.plus!.user!, { id: 0, email: to }, req.ip ?? null, error instanceof Error ? error.message.slice(0, 200) : "send failed");
+            return false;
+        }
+    }
+
+    plus.post("/admin/invites", requireAdmin, async (req: Req, res) => {
         const actor = req.plus!.user!;
         const email = field(req, "email").trim();
         const role = (field(req, "role") || "member") as Role;
@@ -377,7 +721,9 @@ export function createGateway(config: GatewayConfig): Gateway {
         }
         const token = db.createToken("invite", email, role, null, actor.id, INVITE_TTL_MS);
         db.audit("invite-created", actor, { id: 0, email }, req.ip ?? null, role);
-        res.send(adminView(req, { ok: `Invite created for ${email}. It expires in 72 hours.`, link: `${baseUrl(req)}/plus/invite/${token}`, linkLabel: `Invite link for ${email}` }));
+        const link = `${baseUrl(req)}/plus/invite/${token}`;
+        const emailed = await emailLink(req, email, "you're invited", `${actor.name} invited you to TriliumPlus, your organization's private notes.\n\nCreate your account here within 72 hours:\n${link}\n`);
+        res.send(adminView(req, { ok: `Invite created for ${email}. It expires in 72 hours.`, link, linkLabel: `Invite link for ${email}`, emailed }));
     });
 
     plus.post("/admin/invites/:id/revoke", requireAdmin, (req: Req, res) => {
@@ -434,12 +780,81 @@ export function createGateway(config: GatewayConfig): Gateway {
         res.send(adminView(req, { ok: `${user.email} is now ${role === "admin" ? "an admin" : "a member"}.` }));
     });
 
-    plus.post("/admin/users/:id/reset-password", requireAdmin, (req: Req, res) => {
+    plus.post("/admin/users/:id/reset-password", requireAdmin, async (req: Req, res) => {
         const user = target(req, res);
         if (!user) return;
         const token = db.createToken("reset", user.email, user.role, user.id, req.plus!.user!.id, RESET_TTL_MS);
         db.audit("password-reset-created", req.plus!.user!, user, req.ip ?? null);
-        res.send(adminView(req, { ok: `Reset link created for ${user.email}. It expires in 24 hours; their current password keeps working until they use it.`, link: `${baseUrl(req)}/plus/reset/${token}`, linkLabel: `Password reset link for ${user.email}` }));
+        const link = `${baseUrl(req)}/plus/reset/${token}`;
+        const emailed = await emailLink(req, user.email, "reset your password", `Hi ${user.name},\n\nAn administrator made a link for you to choose a new password. It works once, within 24 hours:\n${link}\n\nYour current password keeps working until you use it.\n`);
+        res.send(adminView(req, { ok: `Reset link created for ${user.email}. It expires in 24 hours; their current password keeps working until they use it.`, link, linkLabel: `Password reset link for ${user.email}`, emailed }));
+    });
+
+    plus.post("/admin/users/:id/reset-2fa", requireAdmin, async (req: Req, res) => {
+        const user = target(req, res);
+        if (!user) return;
+        db.resetMfa(user.id);
+        db.deleteSessionsForUser(user.id);
+        db.audit("2fa-reset", req.plus!.user!, user, req.ip ?? null);
+        notify(user, "two-step sign-in reset", "An administrator reset your two-step sign-in. You'll set it up again the next time you sign in.");
+        res.send(adminView(req, { ok: `Two-step sign-in for ${user.email} was reset and they were signed out. They'll set it up again at their next sign-in.` }));
+    });
+
+    // Organization settings: owner only.
+
+    function requireOwner(req: Req, res: Response, next: NextFunction) {
+        requireUser(req, res, () => {
+            if (req.plus!.user!.role !== "owner") {
+                res.status(403).send(views.messagePage("Owner only", "Only the main administrator can change organization settings.", me(req)));
+                return;
+            }
+            next();
+        });
+    }
+
+    function settingsView(req: Req, flash?: views.SettingsView["flash"]): string {
+        const fromEnv = Object.fromEntries((Object.keys(SMTP_ENV) as SmtpField[]).map((f) => [f, mailer.fromEnv(f)])) as Record<SmtpField, boolean>;
+        const smtp = mailer.settings();
+        return views.settingsPage({
+            me: me(req), policy: policy(), policyFromEnv: policyFromEnv(), smtp: { ...smtp, password: "" }, fromEnv,
+            passwordSaved: !!smtp.password, flash
+        });
+    }
+
+    plus.get("/admin/settings", requireOwner, (req: Req, res) => {
+        res.send(settingsView(req));
+    });
+
+    plus.post("/admin/settings/policy", requireOwner, (req: Req, res) => {
+        const value = field(req, "policy");
+        if (policyFromEnv()) return res.status(409).send(settingsView(req, { error: "The policy is set by MFA_POLICY on the server." }));
+        if (!(value in views.POLICY_LABELS)) return res.status(400).send(settingsView(req, { error: "Pick a policy." }));
+        db.setSetting("mfa.policy", value);
+        db.audit("2fa-policy-changed", req.plus!.user!, null, req.ip ?? null, value);
+        res.send(settingsView(req, { ok: `Two-step sign-in: ${views.POLICY_LABELS[value as views.MfaPolicy].toLowerCase()}.` }));
+    });
+
+    plus.post("/admin/settings/email", requireOwner, (req: Req, res) => {
+        const port = field(req, "port").trim();
+        if (port && !/^\d{1,5}$/.test(port)) return res.status(400).send(settingsView(req, { error: "The port must be a number." }));
+        const security = field(req, "security");
+        if (security && !["starttls", "tls", "none"].includes(security)) return res.status(400).send(settingsView(req, { error: "Pick a security option." }));
+        mailer.save({ host: field(req, "host"), port, security, user: field(req, "user"), password: field(req, "password"), from: field(req, "from") });
+        db.audit("email-settings-changed", req.plus!.user!, null, req.ip ?? null);
+        res.send(settingsView(req, { ok: mailer.configured() ? "Email settings saved. Send a test email to check them." : "Saved. Email stays off until the server and from address are filled in." }));
+    });
+
+    plus.post("/admin/settings/email/test", requireOwner, async (req: Req, res) => {
+        const user = req.plus!.user!;
+        if (!mailer.configured()) return res.status(400).send(settingsView(req, { error: "Fill in the server and from address first." }));
+        try {
+            await mailer.sendMail({ to: user.email, subject: "TriliumPlus: test email", text: `Hi ${user.name},\n\nThis test email shows TriliumPlus can send sign-in codes and invites.\n` });
+            db.audit("email-test-sent", user, user, req.ip ?? null);
+            res.send(settingsView(req, { ok: `Test email sent to ${user.email}. Check your inbox and spam folder.` }));
+        } catch (error) {
+            db.audit("email-failed", user, user, req.ip ?? null, error instanceof Error ? error.message.slice(0, 200) : "send failed");
+            res.status(502).send(settingsView(req, { error: `The email server refused or didn't answer: ${error instanceof Error ? error.message.slice(0, 300) : "unknown error"}` }));
+        }
     });
 
     plus.post("/admin/users/:id/delete", requireAdmin, async (req: Req, res) => {
@@ -474,16 +889,18 @@ export function createGateway(config: GatewayConfig): Gateway {
 
     // Any other /plus address is not a page.
     app.use("/plus", (req, res) => {
-        if (!loadSession(req.headers.cookie).user) return res.redirect(303, "/plus/login");
+        if (!loadSession(req.headers.cookie, ["full", "mfa", "enroll"]).user) return res.redirect(303, "/plus/login");
         res.status(404).send(views.messagePage("Not found", "There is no page at this address."));
     });
 
     // Everything else belongs to the signed-in user's own Trilium. Without a session, every request,
     // page or API call alike, is sent to the sign-in screen and never reaches an instance.
     app.use((req, res) => {
-        const { user } = loadSession(req.headers.cookie);
+        const { user, stage } = loadSession(req.headers.cookie);
         if (!user) {
             if (db.countUsers() === 0) return res.redirect(303, "/plus/setup");
+            const pending = pendingPath(stage);
+            if (pending) return res.redirect(303, pending);
             const next = req.method === "GET" && !isBlocked(req.originalUrl) ? `?next=${encodeURIComponent(req.originalUrl)}` : "";
             return res.redirect(303, `/plus/login${next}`);
         }
@@ -525,7 +942,7 @@ export function createGateway(config: GatewayConfig): Gateway {
     usage.start();
 
     return {
-        app, server, db, instances, usage,
+        app, server, db, instances, usage, mailer, box,
         async close() {
             clearInterval(pruner);
             const closed = new Promise<void>((resolve) => server.close(() => resolve()));

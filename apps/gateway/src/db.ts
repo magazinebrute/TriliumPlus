@@ -31,8 +31,10 @@ export interface Session {
     id_hash: string;
     user_id: number;
     csrf: string;
-    /** "full" once every sign-in step is done; step 4 adds the second-factor stage. */
-    stage: string;
+    /** "full" once every sign-in step is done; "mfa" while a second factor is due; "enroll" while one must be set up. */
+    stage: SessionStage;
+    /** Wrong second-factor codes typed in this session. */
+    mfa_failures: number;
     created_at: number;
     last_seen_at: number;
     expires_at: number;
@@ -40,7 +42,26 @@ export interface Session {
     user_agent: string | null;
 }
 
+export type SessionStage = "full" | "mfa" | "enroll";
+
 export type TokenKind = "invite" | "reset";
+
+export interface MfaState {
+    user_id: number;
+    totp_secret: string | null;
+    totp_last_step: number | null;
+    totp_enabled_at: number | null;
+    email_enabled_at: number | null;
+}
+
+export interface Device {
+    id_hash: string;
+    user_id: number;
+    user_agent: string | null;
+    first_seen_at: number;
+    last_seen_at: number;
+    trusted_until: number | null;
+}
 
 export interface Token {
     id_hash: string;
@@ -89,6 +110,43 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_agent TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS mfa (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    totp_secret TEXT,
+    totp_last_step INTEGER,
+    totp_enabled_at INTEGER,
+    email_enabled_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    used_at INTEGER,
+    PRIMARY KEY (user_id, code_hash)
+);
+CREATE TABLE IF NOT EXISTS email_codes (
+    session_hash TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_hash, purpose)
+);
+CREATE TABLE IF NOT EXISTS pending_totp (
+    session_hash TEXT PRIMARY KEY,
+    secret TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+    id_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_agent TEXT,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    trusted_until INTEGER
+);
+CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id);
 CREATE TABLE IF NOT EXISTS tokens (
     id_hash TEXT PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('invite', 'reset')),
@@ -150,6 +208,8 @@ export class GatewayDb {
     private migrate() {
         const columns = (this.db.prepare("PRAGMA table_info(users)").all() as { name: string }[]).map((c) => c.name);
         if (!columns.includes("last_active_at")) this.db.exec("ALTER TABLE users ADD COLUMN last_active_at INTEGER");
+        const sessionColumns = (this.db.prepare("PRAGMA table_info(sessions)").all() as { name: string }[]).map((c) => c.name);
+        if (!sessionColumns.includes("mfa_failures")) this.db.exec("ALTER TABLE sessions ADD COLUMN mfa_failures INTEGER NOT NULL DEFAULT 0");
     }
 
     close() {
@@ -217,22 +277,23 @@ export class GatewayDb {
 
     // Sessions
 
-    createSession(userId: number, maxAgeMs: number, ip: string | null, userAgent: string | null): { token: string; session: Session } {
+    createSession(userId: number, maxAgeMs: number, ip: string | null, userAgent: string | null, stage: SessionStage = "full"): { token: string; session: Session } {
         const token = newToken();
         const now = Date.now();
         const session: Session = {
             id_hash: hashToken(token),
             user_id: userId,
             csrf: newToken(),
-            stage: "full",
+            stage,
+            mfa_failures: 0,
             created_at: now,
             last_seen_at: now,
             expires_at: now + maxAgeMs,
             ip,
             user_agent: userAgent ? userAgent.slice(0, 300) : null
         };
-        this.db.prepare(`INSERT INTO sessions (id_hash, user_id, csrf, stage, created_at, last_seen_at, expires_at, ip, user_agent)
-            VALUES (@id_hash, @user_id, @csrf, @stage, @created_at, @last_seen_at, @expires_at, @ip, @user_agent)`).run(session);
+        this.db.prepare(`INSERT INTO sessions (id_hash, user_id, csrf, stage, mfa_failures, created_at, last_seen_at, expires_at, ip, user_agent)
+            VALUES (@id_hash, @user_id, @csrf, @stage, @mfa_failures, @created_at, @last_seen_at, @expires_at, @ip, @user_agent)`).run(session);
         return { token, session };
     }
 
@@ -250,7 +311,12 @@ export class GatewayDb {
     }
 
     listSessions(userId: number): Session[] {
-        return this.db.prepare("SELECT * FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC").all(userId, Date.now()) as Session[];
+        return this.db.prepare("SELECT * FROM sessions WHERE user_id = ? AND stage = 'full' AND expires_at > ? ORDER BY last_seen_at DESC").all(userId, Date.now()) as Session[];
+    }
+
+    countMfaFailure(idHash: string): number {
+        this.db.prepare("UPDATE sessions SET mfa_failures = mfa_failures + 1 WHERE id_hash = ?").run(idHash);
+        return (this.db.prepare("SELECT mfa_failures FROM sessions WHERE id_hash = ?").get(idHash) as { mfa_failures: number } | undefined)?.mfa_failures ?? Infinity;
     }
 
     deleteSessionByHash(idHash: string) {
@@ -295,6 +361,139 @@ export class GatewayDb {
         this.db.prepare("DELETE FROM tokens WHERE id_hash = ?").run(idHash);
     }
 
+    // Second factors
+
+    getMfa(userId: number): MfaState {
+        return (this.db.prepare("SELECT * FROM mfa WHERE user_id = ?").get(userId) as MfaState | undefined)
+            ?? { user_id: userId, totp_secret: null, totp_last_step: null, totp_enabled_at: null, email_enabled_at: null };
+    }
+
+    private upsertMfa(userId: number) {
+        this.db.prepare("INSERT INTO mfa (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING").run(userId);
+    }
+
+    setTotp(userId: number, sealedSecret: string | null, step: number | null) {
+        this.upsertMfa(userId);
+        this.db.prepare("UPDATE mfa SET totp_secret = ?, totp_last_step = ?, totp_enabled_at = ? WHERE user_id = ?")
+            .run(sealedSecret, step, sealedSecret ? Date.now() : null, userId);
+    }
+
+    /** Records the step a code was used for; false when that step (or a later one) was already used. */
+    useTotpStep(userId: number, step: number): boolean {
+        return this.db.prepare("UPDATE mfa SET totp_last_step = ? WHERE user_id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)").run(step, userId, step).changes === 1;
+    }
+
+    setEmailMfa(userId: number, enabled: boolean) {
+        this.upsertMfa(userId);
+        this.db.prepare("UPDATE mfa SET email_enabled_at = ? WHERE user_id = ?").run(enabled ? Date.now() : null, userId);
+    }
+
+    resetMfa(userId: number) {
+        this.db.prepare("DELETE FROM mfa WHERE user_id = ?").run(userId);
+        this.db.prepare("DELETE FROM recovery_codes WHERE user_id = ?").run(userId);
+        this.db.prepare("UPDATE devices SET trusted_until = NULL WHERE user_id = ?").run(userId);
+    }
+
+    replaceRecoveryCodes(userId: number, codeHashes: string[]) {
+        this.db.transaction(() => {
+            this.db.prepare("DELETE FROM recovery_codes WHERE user_id = ?").run(userId);
+            const insert = this.db.prepare("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)");
+            for (const hash of codeHashes) insert.run(userId, hash);
+        })();
+    }
+
+    useRecoveryCode(userId: number, codeHash: string): boolean {
+        return this.db.prepare("UPDATE recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL").run(Date.now(), userId, codeHash).changes === 1;
+    }
+
+    recoveryCodesLeft(userId: number): number {
+        return (this.db.prepare("SELECT COUNT(*) AS n FROM recovery_codes WHERE user_id = ? AND used_at IS NULL").get(userId) as { n: number }).n;
+    }
+
+    setEmailCode(sessionHash: string, purpose: string, userId: number, codeHash: string, ttlMs: number) {
+        const now = Date.now();
+        this.db.prepare(`INSERT INTO email_codes (session_hash, purpose, user_id, code_hash, created_at, expires_at, attempts) VALUES (?, ?, ?, ?, ?, ?, 0)
+            ON CONFLICT(session_hash, purpose) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at, expires_at = excluded.expires_at, attempts = 0`)
+            .run(sessionHash, purpose, userId, codeHash, now, now + ttlMs);
+    }
+
+    getEmailCode(sessionHash: string, purpose: string): { code_hash: string; created_at: number; expires_at: number; attempts: number } | undefined {
+        return this.db.prepare("SELECT code_hash, created_at, expires_at, attempts FROM email_codes WHERE session_hash = ? AND purpose = ?").get(sessionHash, purpose) as never;
+    }
+
+    countEmailCodeAttempt(sessionHash: string, purpose: string) {
+        this.db.prepare("UPDATE email_codes SET attempts = attempts + 1 WHERE session_hash = ? AND purpose = ?").run(sessionHash, purpose);
+    }
+
+    deleteEmailCode(sessionHash: string, purpose: string) {
+        this.db.prepare("DELETE FROM email_codes WHERE session_hash = ? AND purpose = ?").run(sessionHash, purpose);
+    }
+
+    /** Email codes sent to a user in the last hour, for the sending limit. */
+    emailCodesSentSince(userId: number, since: number): number {
+        return (this.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE target_id = ? AND action = 'email-code-sent' AND at > ?").get(userId, since) as { n: number }).n;
+    }
+
+    setPendingTotp(sessionHash: string, sealedSecret: string) {
+        this.db.prepare("INSERT INTO pending_totp (session_hash, secret, created_at) VALUES (?, ?, ?) ON CONFLICT(session_hash) DO UPDATE SET secret = excluded.secret, created_at = excluded.created_at")
+            .run(sessionHash, sealedSecret, Date.now());
+    }
+
+    getPendingTotp(sessionHash: string): string | undefined {
+        return (this.db.prepare("SELECT secret FROM pending_totp WHERE session_hash = ? AND created_at > ?").get(sessionHash, Date.now() - 30 * 60_000) as { secret: string } | undefined)?.secret;
+    }
+
+    deletePendingTotp(sessionHash: string) {
+        this.db.prepare("DELETE FROM pending_totp WHERE session_hash = ?").run(sessionHash);
+    }
+
+    /** Replaces a session with a fresh one at a new stage, so a token seen before sign-in finished is worthless after. */
+    promoteSession(oldHash: string, stage: SessionStage, maxAgeMs: number): { token: string; session: Session } | undefined {
+        const old = this.db.prepare("SELECT * FROM sessions WHERE id_hash = ?").get(oldHash) as Session | undefined;
+        if (!old) return undefined;
+        this.deleteSessionByHash(oldHash);
+        this.db.prepare("DELETE FROM email_codes WHERE session_hash = ?").run(oldHash);
+        this.db.prepare("DELETE FROM pending_totp WHERE session_hash = ?").run(oldHash);
+        return this.createSession(old.user_id, maxAgeMs, old.ip, old.user_agent, stage);
+    }
+
+    // Devices
+
+    getDevice(token: string, userId: number): Device | undefined {
+        return this.db.prepare("SELECT * FROM devices WHERE id_hash = ? AND user_id = ?").get(hashToken(token), userId) as Device | undefined;
+    }
+
+    /** Records a browser the user signed in from; returns its token when it is new. */
+    seeDevice(token: string | undefined, userId: number, userAgent: string | null): { token: string; isNew: boolean } {
+        const now = Date.now();
+        if (token && this.getDevice(token, userId)) {
+            this.db.prepare("UPDATE devices SET last_seen_at = ? WHERE id_hash = ?").run(now, hashToken(token));
+            return { token, isNew: false };
+        }
+        const fresh = newToken();
+        this.db.prepare("INSERT INTO devices (id_hash, user_id, user_agent, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)")
+            .run(hashToken(fresh), userId, userAgent ? userAgent.slice(0, 300) : null, now, now);
+        return { token: fresh, isNew: true };
+    }
+
+    trustDevice(token: string, userId: number, untilMs: number) {
+        this.db.prepare("UPDATE devices SET trusted_until = ? WHERE id_hash = ? AND user_id = ?").run(untilMs, hashToken(token), userId);
+    }
+
+    isTrustedDevice(token: string | undefined, userId: number): boolean {
+        if (!token) return false;
+        const device = this.getDevice(token, userId);
+        return !!device?.trusted_until && device.trusted_until > Date.now();
+    }
+
+    countTrustedDevices(userId: number): number {
+        return (this.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE user_id = ? AND trusted_until > ?").get(userId, Date.now()) as { n: number }).n;
+    }
+
+    forgetTrustedDevices(userId: number) {
+        this.db.prepare("UPDATE devices SET trusted_until = NULL WHERE user_id = ?").run(userId);
+    }
+
     // Usage
 
     /** Adds request counts per user for one UTC day and moves each user's last-active time forward. */
@@ -318,7 +517,7 @@ export class GatewayDb {
             SELECT u.id AS user_id,
                 (SELECT COUNT(*) FROM activity_days a WHERE a.user_id = u.id AND a.day > ?) AS active_days_30,
                 (SELECT COALESCE(SUM(requests), 0) FROM activity_days a WHERE a.user_id = u.id AND a.day > ?) AS requests_30,
-                (SELECT COUNT(*) FROM audit WHERE target_id = u.id AND action IN ('sign-in', 'invite-accepted', 'owner-created') AND at > ?) AS sign_ins_30,
+                (SELECT COUNT(*) FROM audit WHERE target_id = u.id AND action = 'sign-in' AND at > ?) AS sign_ins_30,
                 (SELECT COUNT(*) FROM audit WHERE target_id = u.id AND action IN ('sign-in-failed', 'sign-in-blocked') AND at > ?) AS failed_sign_ins_30
             FROM users u`).all(sinceDay, sinceDay, since, since) as UserActivity[];
         return new Map(rows.map((row) => [row.user_id, row]));
@@ -351,6 +550,9 @@ export class GatewayDb {
         this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
         this.db.prepare("DELETE FROM tokens WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at <= ?)").run(now, now - 30 * DAY);
         this.db.prepare("DELETE FROM audit WHERE at <= ?").run(now - AUDIT_RETENTION_DAYS * DAY);
+        this.db.prepare("DELETE FROM email_codes WHERE expires_at <= ?").run(now);
+        this.db.prepare("DELETE FROM pending_totp WHERE created_at <= ?").run(now - 30 * 60_000);
+        this.db.prepare("DELETE FROM devices WHERE last_seen_at <= ?").run(now - 400 * DAY);
         this.db.prepare("DELETE FROM activity_days WHERE day <= ?").run(new Date(now - 400 * DAY).toISOString().slice(0, 10));
     }
 }
