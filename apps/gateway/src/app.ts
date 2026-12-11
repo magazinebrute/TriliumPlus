@@ -11,6 +11,7 @@ import { InstanceManager } from "./instances.ts";
 import { hashPassword, passwordProblem, verifyPassword } from "./passwords.ts";
 import { proxyHttp, proxyUpgrade } from "./proxy.ts";
 import { RateLimiter } from "./rate_limit.ts";
+import { NoteStatsReader, UsageTracker } from "./usage.ts";
 import * as views from "./views.ts";
 
 const SESSION_COOKIE = "tplus_sid";
@@ -55,6 +56,7 @@ export interface Gateway {
     server: http.Server;
     db: GatewayDb;
     instances: InstanceManager;
+    usage: UsageTracker;
     close(): Promise<void>;
 }
 
@@ -95,6 +97,8 @@ export function createGateway(config: GatewayConfig): Gateway {
         startTimeoutSeconds: config.instanceStartTimeoutSeconds
     });
     const loginLimiter = new RateLimiter();
+    const usage = new UsageTracker(db);
+    const noteStats = new NoteStatsReader((userId) => instances.userDataDir(userId));
 
     const app = express();
     app.disable("x-powered-by");
@@ -339,6 +343,23 @@ export function createGateway(config: GatewayConfig): Gateway {
         res.send(adminView(req));
     });
 
+    function insightRows(): views.InsightRow[] {
+        usage.flush();
+        const activity = db.activitySummary();
+        return db.listUsers().map((user) => ({ user, activity: activity.get(user.id), stats: noteStats.get(user.id), running: instances.isRunning(user.id) }));
+    }
+
+    plus.get("/admin/insights", requireAdmin, (req: Req, res) => {
+        const sort = (String(req.query.sort ?? "last-active") in views.INSIGHT_SORTS ? String(req.query.sort ?? "last-active") : "last-active") as views.InsightSort;
+        res.send(views.insightsPage(me(req), insightRows(), sort, db.dailyActiveUsers(30), config.maxUsers));
+    });
+
+    plus.get("/admin/insights.csv", requireAdmin, (req: Req, res) => {
+        db.audit("insights-exported", req.plus!.user!, null, req.ip ?? null);
+        res.set({ "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="triliumplus-users-${new Date().toISOString().slice(0, 10)}.csv"` });
+        res.send(views.insightsCsv(insightRows()));
+    });
+
     plus.get("/admin/log", requireAdmin, (req: Req, res) => {
         res.send(views.auditPage(me(req), db.listAudit(500)));
     });
@@ -469,6 +490,7 @@ export function createGateway(config: GatewayConfig): Gateway {
         if (isBlocked(req.originalUrl)) {
             return res.status(404).send(views.messagePage("Not available", "TriliumPlus signs you in through its own sign-in page, so this Trilium address is turned off."));
         }
+        usage.hit(user.id);
         instances.ensure(user.id).then(
             (port) => proxyHttp(req, res, port, () => instances.touch(user.id)),
             (error: unknown) => {
@@ -490,16 +512,20 @@ export function createGateway(config: GatewayConfig): Gateway {
         }
         instances.ensure(user.id).then((port) => {
             instances.socketOpened(user.id);
-            proxyUpgrade(req, socket, head, port, () => instances.touch(user.id), () => instances.socketClosed(user.id));
+            proxyUpgrade(req, socket, head, port, () => {
+                instances.touch(user.id);
+                usage.touch(user.id);
+            }, () => instances.socketClosed(user.id));
         }, () => socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"));
     });
 
     const pruner = setInterval(() => db.prune(), 60 * 60 * 1000);
     pruner.unref();
     instances.startSweeper();
+    usage.start();
 
     return {
-        app, server, db, instances,
+        app, server, db, instances, usage,
         async close() {
             clearInterval(pruner);
             const closed = new Promise<void>((resolve) => server.close(() => resolve()));
@@ -507,6 +533,7 @@ export function createGateway(config: GatewayConfig): Gateway {
             for (const socket of upgraded) socket.destroy();
             await closed;
             await instances.stopAll();
+            usage.stop();
             db.close();
         }
     };

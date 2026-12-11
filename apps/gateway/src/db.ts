@@ -15,6 +15,16 @@ export interface User {
     password_hash: string;
     created_at: number;
     last_login_at: number | null;
+    /** Last request or live-update traffic to their notes, saved at most once a minute. */
+    last_active_at: number | null;
+}
+
+export interface UserActivity {
+    user_id: number;
+    active_days_30: number;
+    requests_30: number;
+    sign_ins_30: number;
+    failed_sign_ins_30: number;
 }
 
 export interface Session {
@@ -102,6 +112,12 @@ CREATE TABLE IF NOT EXISTS audit (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
+CREATE TABLE IF NOT EXISTS activity_days (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -128,6 +144,12 @@ export class GatewayDb {
         this.db.pragma("journal_mode = WAL");
         this.db.pragma("foreign_keys = ON");
         this.db.exec(SCHEMA);
+        this.migrate();
+    }
+
+    private migrate() {
+        const columns = (this.db.prepare("PRAGMA table_info(users)").all() as { name: string }[]).map((c) => c.name);
+        if (!columns.includes("last_active_at")) this.db.exec("ALTER TABLE users ADD COLUMN last_active_at INTEGER");
     }
 
     close() {
@@ -273,6 +295,45 @@ export class GatewayDb {
         this.db.prepare("DELETE FROM tokens WHERE id_hash = ?").run(idHash);
     }
 
+    // Usage
+
+    /** Adds request counts per user for one UTC day and moves each user's last-active time forward. */
+    recordActivity(hits: Map<number, { requests: number; lastAt: number }>) {
+        const addDay = this.db.prepare(`INSERT INTO activity_days (user_id, day, requests) VALUES (?, ?, ?)
+            ON CONFLICT(user_id, day) DO UPDATE SET requests = requests + excluded.requests`);
+        const setActive = this.db.prepare("UPDATE users SET last_active_at = MAX(COALESCE(last_active_at, 0), ?) WHERE id = ?");
+        this.db.transaction(() => {
+            for (const [userId, { requests, lastAt }] of hits) {
+                if (!this.getUser(userId)) continue;
+                addDay.run(userId, new Date(lastAt).toISOString().slice(0, 10), requests);
+                setActive.run(lastAt, userId);
+            }
+        })();
+    }
+
+    activitySummary(now = Date.now()): Map<number, UserActivity> {
+        const since = now - 30 * DAY;
+        const sinceDay = new Date(since).toISOString().slice(0, 10);
+        const rows = this.db.prepare(`
+            SELECT u.id AS user_id,
+                (SELECT COUNT(*) FROM activity_days a WHERE a.user_id = u.id AND a.day > ?) AS active_days_30,
+                (SELECT COALESCE(SUM(requests), 0) FROM activity_days a WHERE a.user_id = u.id AND a.day > ?) AS requests_30,
+                (SELECT COUNT(*) FROM audit WHERE target_id = u.id AND action IN ('sign-in', 'invite-accepted', 'owner-created') AND at > ?) AS sign_ins_30,
+                (SELECT COUNT(*) FROM audit WHERE target_id = u.id AND action IN ('sign-in-failed', 'sign-in-blocked') AND at > ?) AS failed_sign_ins_30
+            FROM users u`).all(sinceDay, sinceDay, since, since) as UserActivity[];
+        return new Map(rows.map((row) => [row.user_id, row]));
+    }
+
+    /** Distinct users active on each of the last `days` UTC days, oldest first. */
+    dailyActiveUsers(days: number, now = Date.now()): { day: string; users: number }[] {
+        const counts = new Map((this.db.prepare("SELECT day, COUNT(*) AS users FROM activity_days WHERE day > ? GROUP BY day")
+            .all(new Date(now - days * DAY).toISOString().slice(0, 10)) as { day: string; users: number }[]).map((r) => [r.day, r.users]));
+        return Array.from({ length: days }, (_, i) => {
+            const day = new Date(now - (days - 1 - i) * DAY).toISOString().slice(0, 10);
+            return { day, users: counts.get(day) ?? 0 };
+        });
+    }
+
     // Audit log
 
     audit(action: string, actor: Pick<User, "id" | "email"> | null, target: Pick<User, "id" | "email"> | null, ip: string | null, detail?: string) {
@@ -290,5 +351,6 @@ export class GatewayDb {
         this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
         this.db.prepare("DELETE FROM tokens WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at <= ?)").run(now, now - 30 * DAY);
         this.db.prepare("DELETE FROM audit WHERE at <= ?").run(now - AUDIT_RETENTION_DAYS * DAY);
+        this.db.prepare("DELETE FROM activity_days WHERE day <= ?").run(new Date(now - 400 * DAY).toISOString().slice(0, 10));
     }
 }

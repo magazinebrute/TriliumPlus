@@ -355,6 +355,56 @@ describe("user limit", () => {
     });
 });
 
+describe("usage insights", () => {
+    it("shows per-user usage and days since sign-in to admins only", async () => {
+        const owner = await setupOwner();
+        const member = await join("member@example.org", undefined, owner);
+        await member.get("/api/a", "application/json");
+        await member.get("/api/b", "application/json");
+
+        // A third account that has never signed in.
+        const neverPath = await invite(owner, "quiet@example.org");
+        await new Client(base).submit(neverPath, neverPath, { name: "Quiet", password: "plum-river-lantern-42", confirm: "plum-river-lantern-42" });
+        gateway.db.db.prepare("UPDATE users SET last_login_at = NULL WHERE email = 'quiet@example.org'").run();
+        // And one last seen 45 days ago.
+        gateway.db.db.prepare("UPDATE users SET last_login_at = ?, last_active_at = ? WHERE email = 'member@example.org'").run(Date.now() - 45 * 86_400_000, Date.now() - 45 * 86_400_000);
+
+        const page = await owner.get("/plus/admin/insights?sort=storage");
+        expect(page.status).toBe(200);
+        const html = await page.text();
+        expect(html).toContain("45 days ago");
+        expect(html).toContain("never signed in");
+        expect(html).toContain("inactive 30+ days");
+        expect(html).toContain("Storage ▾");
+
+        const admin = await (await owner.get("/plus/admin")).text();
+        expect(admin).toContain("45 days ago");
+
+        expect((await member.get("/plus/admin/insights")).status).toBe(403);
+    });
+
+    it("counts requests per day and exports a CSV", async () => {
+        const owner = await setupOwner();
+        await owner.get("/api/one", "application/json");
+        await owner.get("/api/two", "application/json");
+        gateway.usage.flush();
+        const activity = gateway.db.activitySummary().get(1)!;
+        expect(activity.requests_30).toBeGreaterThanOrEqual(2);
+        expect(activity.active_days_30).toBe(1);
+        expect(activity.sign_ins_30).toBe(1);
+        expect(gateway.db.getUser(1)!.last_active_at).toBeGreaterThan(Date.now() - 60_000);
+        expect(gateway.db.dailyActiveUsers(30).at(-1)!.users).toBe(1);
+
+        gateway.db.setUserName(1, "=HYPERLINK(1)");
+        const csv = await owner.get("/plus/admin/insights.csv");
+        expect(csv.headers.get("content-type")).toContain("text/csv");
+        const text = await csv.text();
+        expect(text.split("\r\n")[0]).toContain("days_since_sign_in");
+        expect(text).toContain("'=HYPERLINK(1)");
+        expect(text).toContain("owner@example.org,owner,active");
+    });
+});
+
 describe("idle notes", () => {
     it("stops a user's Trilium after the idle time and starts it again on the next request", async () => {
         await setupOwner();

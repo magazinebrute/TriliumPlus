@@ -21,7 +21,12 @@ browser ──> gateway (:8080) ──> Trilium for user 1 (127.0.0.1, random po
   after `IDLE_MINUTES` without traffic. A new user's database is created empty on first start.
 - **Deleting a user** moves their folder to `data/deleted/` instead of erasing it.
 
-Gateway pages live under `/plus/`: `setup`, `login`, `account`, `admin`, `admin/log`, and the one-time
+- **Usage insights** (`/plus/admin/insights`, admins only): per user, last sign-in and days since, last
+  time they used their notes, days active and sign-ins in the last 30 days, failed sign-ins, note count,
+  last edit and storage; totals, people flagged inactive 30+ days or never signed in, a daily chart, and a
+  CSV download. Activity is counted in memory and saved once a minute.
+
+Gateway pages live under `/plus/`: `setup`, `login`, `account`, `admin`, `admin/insights`, `admin/log`, and the one-time
 `invite/<token>` and `reset/<token>` links. Inside Trilium, the main menu has **Account and security** and
 **Organization admin** next to **Log out**.
 
