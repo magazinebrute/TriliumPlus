@@ -1,0 +1,69 @@
+name: triliumplus
+# Tests the TriliumPlus gateway, and on plus-v* tags publishes the image Virtualmin installs.
+# The tag prefix keeps clear of upstream Trilium's own v* release workflow.
+# Images always go to GitHub's registry (ghcr.io), and to Docker Hub too when the
+# DOCKERHUB_USERNAME and DOCKERHUB_TOKEN repository secrets exist. Virtualmin pulls from Docker Hub.
+on:
+  push:
+    branches: ['**']
+    paths: ['apps/gateway/**', '.github/workflows/triliumplus.yml']
+    tags: ['plus-v*']
+  pull_request:
+    paths: ['apps/gateway/**']
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter @triliumplus/gateway
+      - run: cd apps/gateway && pnpm run typecheck && pnpm exec vitest run
+  image:
+    if: startsWith(github.ref, 'refs/tags/plus-v') || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: env.HAS_DOCKERHUB == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: tags
+        run: |
+          GHCR="ghcr.io/${GITHUB_REPOSITORY,,}"
+          T="$GHCR:latest"
+          VERSION="${GITHUB_REF_NAME#plus-}"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then T="$T,$GHCR:$VERSION"; fi
+          if [ "$HAS_DOCKERHUB" = "true" ]; then
+            T="$T,docker.io/texasman35/triliumplus:latest"
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then T="$T,docker.io/texasman35/triliumplus:$VERSION"; fi
+          fi
+          echo "list=$T" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/gateway/Containerfile
+          push: true
+          # Plain single-platform image: no attestation entries, which Virtualmin's
+          # Podman architecture check rejects.
+          provenance: false
+          sbom: false
+          platforms: linux/amd64
+          tags: ${{ steps.tags.outputs.list }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}

@@ -1,0 +1,8 @@
+# Build context for apps/gateway/Containerfile (the root of the repository).
+**/node_modules
+**/dist
+**/.vite
+**/.cache
+.git
+apps/gateway/data
+apps/desktop/out

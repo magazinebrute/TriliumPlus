@@ -216,6 +216,34 @@ describe("email server and email codes", () => {
     });
 });
 
+describe("installs set up by Virtualmin", () => {
+    it("creates the administrator from INITIAL_ADMIN_* so nobody else can claim the setup page", async () => {
+        await gateway.close();
+        await start({ INITIAL_ADMIN_EMAIL: "it@example.org", INITIAL_ADMIN_PASSWORD: "virtualmin-made-this-24c", INITIAL_ADMIN_NAME: "IT Desk" });
+        await gateway.initialAdmin;
+        expect(gateway.db.getUserByEmail("it@example.org")).toMatchObject({ role: "owner", name: "IT Desk" });
+        const visitor = new Client(base);
+        expect((await visitor.get("/plus/setup")).headers.get("location")).toBe("/plus/login");
+        const { res } = await signInPassword("it@example.org", "virtualmin-made-this-24c");
+        expect(res.headers.get("location")).toBe("/plus/2fa/setup");
+    });
+
+    it("reads Virtualmin's encryption switches and any SECRET_KEY", async () => {
+        await gateway.close();
+        await start({ SMTP_HOST: "mail.example.org", SMTP_FROM: "n@example.org", SMTP_STARTTLS: "true", SMTP_FORCE_TLS: "true", SMTP_PORT: "465", SECRET_KEY: "a-48-character-random-value-from-virtualmin-xyz1" });
+        expect(gateway.mailer.settings()).toMatchObject({ security: "tls", port: 465 });
+        expect(gateway.mailer.fromEnv("security")).toBe(true);
+        expect(gateway.box.open(gateway.box.seal("ok"))).toBe("ok");
+    });
+
+    it("leaves encryption to the wizard when the install's mail fields were left blank", async () => {
+        await gateway.close();
+        await start({ SMTP_HOST: "", SMTP_STARTTLS: "false", SMTP_FORCE_TLS: "false" });
+        expect(gateway.mailer.fromEnv("security")).toBe(false);
+        expect(gateway.mailer.configured()).toBe(false);
+    });
+});
+
 describe("administrators and two-step sign-in", () => {
     it("can reset a member's second factor, which signs them out and makes them set it up again", async () => {
         const { owner } = await ownerWithAuthenticator();

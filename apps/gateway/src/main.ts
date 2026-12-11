@@ -10,6 +10,7 @@ if (!existsSync(config.triliumMain)) {
 }
 
 const gateway = createGateway(config);
+await gateway.initialAdmin;
 gateway.server.listen(config.port, config.host, () => {
     console.log(`[gateway] TriliumPlus listening on http://${config.host}:${config.port}, data in ${config.dataDir}`);
 });

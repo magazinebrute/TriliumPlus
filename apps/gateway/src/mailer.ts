@@ -34,6 +34,20 @@ export const SMTP_ENV = {
 
 export type SmtpField = keyof typeof SMTP_ENV;
 
+/**
+ * Virtualmin passes the chosen encryption as two switches, SMTP_STARTTLS and SMTP_FORCE_TLS: plain is
+ * false/false, STARTTLS true/false and SSL true/true. Returns "" when neither is set, or when SMTP_HOST is
+ * empty: an install whose mail fields were left blank still sends false/false, and that must not lock the
+ * wizard's encryption choice.
+ */
+export function securityFromSwitches(env: NodeJS.ProcessEnv): SmtpSecurity | "" {
+    const on = (name: string) => env[name]?.trim().toLowerCase();
+    const starttls = on("SMTP_STARTTLS"), force = on("SMTP_FORCE_TLS");
+    if (!env.SMTP_HOST?.trim() || (!starttls && !force)) return "";
+    if (force === "true") return "tls";
+    return starttls === "true" ? "starttls" : "none";
+}
+
 export function defaultPort(security: SmtpSecurity): number {
     return security === "tls" ? 465 : 587;
 }
@@ -72,6 +86,7 @@ export class Mailer {
     }
 
     fromEnv(field: SmtpField): boolean {
+        if (field === "security" && securityFromSwitches(this.env)) return true;
         return !!this.env[SMTP_ENV[field]]?.trim();
     }
 
@@ -85,7 +100,7 @@ export class Mailer {
 
     settings(): SmtpSettings {
         const read = (field: SmtpField) => this.env[SMTP_ENV[field]]?.trim() || this.stored(field);
-        const securityRaw = read("security").toLowerCase();
+        const securityRaw = read("security").toLowerCase() || securityFromSwitches(this.env);
         const security: SmtpSecurity = securityRaw === "tls" || securityRaw === "none" ? securityRaw : "starttls";
         const port = Number.parseInt(read("port"), 10);
         return {

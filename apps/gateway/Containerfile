@@ -1,0 +1,37 @@
+# TriliumPlus: the sign-in gateway and the Trilium server in one image.
+# The gateway listens on PORT (8080) and starts one Trilium process per user on 127.0.0.1.
+# Everything it keeps lives in /data: gateway.db, secret.key and users/<id>/document.db.
+#
+# Build from the repository root:
+#   podman build -t docker.io/texasman35/triliumplus:latest -f apps/gateway/Containerfile .
+
+FROM docker.io/library/node:24.22.3-trixie-slim AS trilium
+RUN corepack enable
+WORKDIR /src
+COPY . .
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 CYPRESS_INSTALL_BINARY=0
+RUN pnpm install --frozen-lockfile && pnpm run server:build
+
+FROM docker.io/library/node:24.22.3-trixie-slim AS gateway
+WORKDIR /app/gateway
+COPY apps/gateway/container/package.json apps/gateway/container/package-lock.json ./
+# better-sqlite3 ships prebuilt N-API binaries, so its node-gyp fallback must not run.
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+FROM docker.io/library/node:24.22.3-trixie-slim
+COPY --from=trilium /src/apps/server/dist /app/trilium
+COPY --from=gateway /app/gateway/node_modules /app/gateway/node_modules
+COPY apps/gateway/container/package.json /app/gateway/package.json
+COPY apps/gateway/src /app/gateway/src
+RUN mkdir -p /data && chown node:node /data && chmod 700 /data
+WORKDIR /app/gateway
+ENV NODE_ENV=production \
+    PORT=8080 \
+    HOST=0.0.0.0 \
+    DATA_DIR=/data \
+    TRILIUM_SERVER_MAIN=/app/trilium/main.mjs
+USER node
+EXPOSE 8080
+VOLUME /data
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD ["node", "/app/gateway/src/healthcheck.ts"]
+CMD ["node", "/app/gateway/src/main.ts"]

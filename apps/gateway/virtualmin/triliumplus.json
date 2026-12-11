@@ -1,0 +1,73 @@
+{
+    "id": "triliumplus",
+    "name": "TriliumPlus",
+    "version": "0.1.0",
+    "description": "Trilium Notes for a whole organization. Each person signs in with their own account and two-step sign-in (email code or authenticator app) and gets a private notes database. The first account is the administrator, who invites the rest and sees usage in the admin panel.",
+    "categories": [
+        "website",
+        "productivity"
+    ],
+    "app_port": 8080,
+    "default_variant": "default",
+    "required_runtime": "rootless",
+    "architectures": [
+        "amd64"
+    ],
+    "required_available_memory_bytes": 1073741824,
+    "required_free_disk_bytes": 2147483648,
+    "required_quota_bytes": 2147483648,
+    "secrets": [
+        "secret_key",
+        "admin_password"
+    ],
+    "secret_bytes": {
+        "secret_key": 32
+    },
+    "initial_login": {
+        "password_key": "admin_password",
+        "password_only": true,
+        "email_key": "admin_email",
+        "password_min_length": 12
+    },
+    "credentials": [
+        ["recipes_credential_username", "{{admin_email}}"],
+        ["recipes_credential_password", "{{admin_password}}"]
+    ],
+    "smtp": true,
+    "variants": [
+        {
+            "id": "default",
+            "components": [
+                {
+                    "role": "application",
+                    "suffix": "web",
+                    "image": "docker.io/texasman35/triliumplus:latest",
+                    "envs": [
+                        "PORT=8080",
+                        "PUBLIC_URL={{url}}",
+                        "COOKIE_SECURE={{secure_cookie}}",
+                        "MAX_USERS=50",
+                        "SECRET_KEY={{secret_key}}",
+                        "INITIAL_ADMIN_EMAIL={{admin_email}}",
+                        "INITIAL_ADMIN_PASSWORD={{admin_password}}",
+                        "SMTP_HOST={{smtp_address}}",
+                        "SMTP_PORT={{smtp_port}}",
+                        "SMTP_USER={{smtp_username}}",
+                        "SMTP_PASSWORD={{smtp_password}}",
+                        "SMTP_FROM={{smtp_from}}",
+                        "SMTP_STARTTLS={{smtp_starttls}}",
+                        "SMTP_FORCE_TLS={{smtp_force_tls}}"
+                    ],
+                    "volumes": [
+                        ["data", "/data", "1000:1000"]
+                    ],
+                    "ready": [
+                        "node",
+                        "/app/gateway/src/healthcheck.ts"
+                    ],
+                    "ready_timeout": 120
+                }
+            ]
+        }
+    ]
+}

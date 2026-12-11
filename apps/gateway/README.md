@@ -69,7 +69,47 @@ The gateway runs its TypeScript directly on Node 22.18 or later (type stripping)
 | `SMTP_SECURITY` | `starttls` | `starttls`, `tls` or `none` |
 | `SMTP_USER` / `SMTP_PASSWORD` | | Email server login, if it needs one |
 | `SMTP_FROM` | | From address, e.g. `TriliumPlus <notes@example.org>` |
-| `SECRET_KEY` | generated into `DATA_DIR/secret.key` | 64 hex characters used to encrypt stored secrets |
+| `SMTP_STARTTLS` / `SMTP_FORCE_TLS` | | Virtualmin's form of `SMTP_SECURITY`: `false`/`false` none, `true`/`false` STARTTLS, `true`/`true` TLS. Ignored without `SMTP_HOST` |
+| `SECRET_KEY` | generated into `DATA_DIR/secret.key` | Encrypts stored secrets: 64 hex characters, or any value of 32 characters or more. Don't change it after setup |
+| `INITIAL_ADMIN_EMAIL` / `INITIAL_ADMIN_PASSWORD` | | On an empty install, create the administrator with these instead of waiting for the first visitor |
+| `INITIAL_ADMIN_NAME` | `Administrator` | Display name for that administrator |
 | `IDLE_MINUTES` | `30` | Stop a user's Trilium after this long without traffic |
 | `INSTANCE_START_TIMEOUT` | `90` | Seconds to wait for a user's Trilium to start |
 | `TRILIUM_SERVER_MAIN` | `../server/dist/main.mjs` | The Trilium server entry started per user |
+
+## Container image
+
+`Containerfile` builds the Trilium server and the gateway into one image that runs as the `node` user (1000)
+and keeps everything in `/data`. Build it from the repository root:
+
+```bash
+podman build -t docker.io/texasman35/triliumplus:latest -f apps/gateway/Containerfile .
+podman run -d -p 8080:8080 -v triliumplus:/data \
+  -e PUBLIC_URL=https://notes.example.org \
+  -e INITIAL_ADMIN_EMAIL=it@example.org -e INITIAL_ADMIN_PASSWORD='a long passphrase' \
+  docker.io/texasman35/triliumplus:latest
+```
+
+`container/package.json` and its lockfile pin the gateway's runtime dependencies for the image; a test
+fails if they drift from `package.json`.
+
+The `triliumplus` GitHub workflow runs the tests on every change here. Pushing a tag such as `plus-v0.1.0`
+builds the image and publishes it to `ghcr.io/<owner>/<repo>`, and to `docker.io/texasman35/triliumplus`
+when the repository has `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets. Tags start with `plus-` so they
+don't start upstream Trilium's own `v*` release workflow.
+
+## Installing on Virtualmin (rootless Podman)
+
+`virtualmin/triliumplus.json` is the application recipe, built the same way as Koha OfflinePlus:
+
+1. Publish the image to Docker Hub as above (Virtualmin pulls from Docker Hub, not ghcr.io).
+2. Create a virtual server for the site, e.g. `notes.example.org`, with SSL.
+3. In Virtualmin's Podman applications, add `virtualmin/triliumplus.json` as a recipe and install it on that
+   server. The form asks for the administrator's email and password (12 characters or more) and,
+   optionally, an outgoing mail server for sign-in codes and invites.
+4. Sign in at the site with that email and password and set up two-step sign-in.
+
+The recipe passes the site address, a generated `SECRET_KEY` and the mail settings to the container, and keeps
+data in the server's `containers/<name>/data` folder (owned by 1000:1000). It needs about 1 GB of free memory:
+each signed-in user's Trilium uses about 130 MB and stops after `IDLE_MINUTES`. To change `MAX_USERS` (50), edit
+it in the recipe before installing. Mail settings left blank can be entered later in Admin, Settings.

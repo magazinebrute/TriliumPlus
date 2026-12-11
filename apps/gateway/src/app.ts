@@ -80,6 +80,8 @@ export interface Gateway {
     usage: UsageTracker;
     mailer: Mailer;
     box: SecretBox;
+    /** Resolves once INITIAL_ADMIN_* has been applied, if it was set. */
+    initialAdmin: Promise<void>;
     close(): Promise<void>;
 }
 
@@ -109,6 +111,32 @@ function safeNext(value: unknown): string {
 function field(req: Request, name: string): string {
     const value = (req.body as Record<string, unknown> | undefined)?.[name];
     return typeof value === "string" ? value : "";
+}
+
+/**
+ * Creates the administrator from INITIAL_ADMIN_EMAIL and INITIAL_ADMIN_PASSWORD on an empty install, so a
+ * server set up by Virtualmin isn't left open for the first visitor to claim. Without them, the first
+ * person to open the site creates the administrator on the setup page.
+ */
+async function createInitialAdmin(db: GatewayDb, env: NodeJS.ProcessEnv): Promise<void> {
+    const email = env.INITIAL_ADMIN_EMAIL?.trim(), password = env.INITIAL_ADMIN_PASSWORD ?? "";
+    if (!email || !password || db.countUsers() > 0) return;
+    if (!EMAIL_PATTERN.test(email)) {
+        console.error(`[gateway] INITIAL_ADMIN_EMAIL "${email}" isn't an email address; open the site to create the administrator instead.`);
+        return;
+    }
+    const problem = passwordProblem(password);
+    if (problem) {
+        console.error(`[gateway] INITIAL_ADMIN_PASSWORD was not used: ${problem}`);
+        return;
+    }
+    const hash = await hashPassword(password);
+    const name = env.INITIAL_ADMIN_NAME?.trim() || "Administrator";
+    const owner = db.db.transaction(() => db.countUsers() === 0 ? db.createUser(email, name, "owner", hash) : undefined)();
+    if (owner) {
+        db.audit("owner-created", null, owner, null, "from INITIAL_ADMIN_EMAIL");
+        console.log(`[gateway] created the administrator ${email}`);
+    }
 }
 
 export function createGateway(config: GatewayConfig, deps: GatewayDeps = {}): Gateway {
@@ -936,13 +964,15 @@ export function createGateway(config: GatewayConfig, deps: GatewayDeps = {}): Ga
         }, () => socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"));
     });
 
+    const initialAdmin = createInitialAdmin(db, env);
+
     const pruner = setInterval(() => db.prune(), 60 * 60 * 1000);
     pruner.unref();
     instances.startSweeper();
     usage.start();
 
     return {
-        app, server, db, instances, usage, mailer, box,
+        app, server, db, instances, usage, mailer, box, initialAdmin,
         async close() {
             clearInterval(pruner);
             const closed = new Promise<void>((resolve) => server.close(() => resolve()));

@@ -1,11 +1,12 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 /**
  * Encrypts values the gateway must read back, such as authenticator secrets and the email server
- * password, with AES-256-GCM. The key is SECRET_KEY (64 hex characters) when set, otherwise a random
- * key kept in DATA_DIR/secret.key, readable only by the gateway's user.
+ * password, with AES-256-GCM. The key comes from SECRET_KEY when set (64 hex characters are used as
+ * is; any other value of 32 or more characters is hashed with SHA-256), otherwise from a random key
+ * kept in DATA_DIR/secret.key, readable only by the gateway's user.
  */
 export class SecretBox {
     private readonly key: Buffer;
@@ -18,8 +19,9 @@ export class SecretBox {
     static load(dataDir: string, envKey: string | undefined): SecretBox {
         const hex = envKey?.trim();
         if (hex) {
-            if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw new Error("SECRET_KEY must be 64 hexadecimal characters (32 bytes)");
-            return new SecretBox(Buffer.from(hex, "hex"));
+            if (/^[0-9a-fA-F]{64}$/.test(hex)) return new SecretBox(Buffer.from(hex, "hex"));
+            if (hex.length < 32) throw new Error("SECRET_KEY must be at least 32 characters");
+            return new SecretBox(createHash("sha256").update(hex, "utf8").digest());
         }
         const file = path.join(dataDir, "secret.key");
         if (!existsSync(file)) {
