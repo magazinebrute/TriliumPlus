@@ -44,6 +44,7 @@ The gateway runs its TypeScript directly on Node 22.18 or later (type stripping)
 | `PUBLIC_URL` | from the request | Address used in invite and reset links, e.g. `https://notes.example.org` |
 | `COOKIE_SECURE` | `true` when `PUBLIC_URL` is https | Mark cookies Secure |
 | `TRUST_PROXY` | `loopback, uniquelocal` | Proxies whose `X-Forwarded-For` is trusted (Express syntax) |
+| `MAX_USERS` | `50` | Most accounts allowed, counting disabled accounts and pending invites; `0` for no limit |
 | `IDLE_MINUTES` | `30` | Stop a user's Trilium after this long without traffic |
 | `INSTANCE_START_TIMEOUT` | `90` | Seconds to wait for a user's Trilium to start |
 | `TRILIUM_SERVER_MAIN` | `../server/dist/main.mjs` | The Trilium server entry started per user |

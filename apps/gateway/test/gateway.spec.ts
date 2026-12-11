@@ -318,6 +318,43 @@ describe("organization admin", () => {
     });
 });
 
+describe("user limit", () => {
+    it("defaults to 50 users, and 0 turns the limit off", () => {
+        expect(loadConfig({}).maxUsers).toBe(50);
+        expect(loadConfig({ MAX_USERS: "0" }).maxUsers).toBe(0);
+        expect(loadConfig({ MAX_USERS: "120" }).maxUsers).toBe(120);
+        expect(loadConfig({ MAX_USERS: "lots" }).maxUsers).toBe(50);
+    });
+
+    it("counts accounts and pending invites against MAX_USERS", async () => {
+        await gateway.close();
+        await startGateway({ MAX_USERS: "3" });
+        const owner = await setupOwner();
+        await join("first@example.org", undefined, owner);
+        await invite(owner, "second@example.org");
+        const admin = await (await owner.get("/plus/admin")).text();
+        expect(admin).toContain("3 of 3 seats used");
+
+        const refused = await owner.submit("/plus/admin", "/plus/admin/invites", { email: "third@example.org", role: "member" });
+        expect(refused.status).toBe(409);
+        expect(await refused.text()).toContain("allows 3 users");
+
+        // Re-sending an invite that already holds a seat is still allowed.
+        const resent = await owner.submit("/plus/admin", "/plus/admin/invites", { email: "second@example.org", role: "member" });
+        expect(resent.status).toBe(200);
+    });
+
+    it("stops an older invite from joining once the server is full", async () => {
+        const owner = await setupOwner();
+        const pending = await invite(owner, "late@example.org");
+        await gateway.close();
+        await startGateway({ MAX_USERS: "1" });
+        const res = await new Client(base).submit(pending, pending, { name: "Late", password: "plum-river-lantern-42", confirm: "plum-river-lantern-42" });
+        expect(res.status).toBe(409);
+        expect(gateway.db.countUsers()).toBe(1);
+    });
+});
+
 describe("idle notes", () => {
     it("stops a user's Trilium after the idle time and starts it again on the next request", async () => {
         await setupOwner();

@@ -139,6 +139,8 @@ export interface AdminView {
     users: User[];
     invites: Token[];
     running: Map<number, { lastActivity: number }>;
+    /** 0 means no limit. */
+    maxUsers: number;
     flash?: { error?: string; ok?: string; link?: string; linkLabel?: string };
 }
 
@@ -148,7 +150,9 @@ function roleOptions(selected: Role, allowAdmin: boolean): string {
 }
 
 export function adminPage(view: AdminView): string {
-    const { me, users, invites, running, flash } = view;
+    const { me, users, invites, running, maxUsers, flash } = view;
+    const taken = users.length + invites.length;
+    const limitLine = maxUsers > 0 ? `${taken} of ${maxUsers} seats used, counting pending invites.` : `${taken} seats used; no user limit is set.`;
     const isOwner = me.user.role === "owner";
     const userRows = users.map((u) => {
         const instance = running.get(u.id);
@@ -171,7 +175,7 @@ export function adminPage(view: AdminView): string {
 
     return layout("Admin", `
         ${notice(flash?.error)}${notice(flash?.ok, "ok")}${linkBox}
-        <div class="card"><h2>Invite someone</h2>
+        <div class="card"><h2>Invite someone</h2><p class="muted">${esc(limitLine)}</p>
             <form method="post" action="/plus/admin/invites" class="row">${csrfField(me.csrf)}
                 <div><label for="invite-email">Email</label><input id="invite-email" name="email" type="email" required maxlength="254"></div>
                 <div class="fit"><label for="invite-role">Role</label><select id="invite-role" name="role">${roleOptions("member", isOwner)}</select></div>

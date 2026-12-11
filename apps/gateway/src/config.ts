@@ -18,6 +18,17 @@ export interface GatewayConfig {
     secureCookies: boolean;
     /** Seconds to wait for a user's Trilium to answer after starting it. */
     instanceStartTimeoutSeconds: number;
+    /** Most accounts allowed, counting disabled accounts and pending invites. 0 means no limit. */
+    maxUsers: number;
+}
+
+export const DEFAULT_MAX_USERS = 50;
+
+function maxUsers(value: string | undefined): number {
+    const trimmed = value?.trim();
+    if (!trimmed) return DEFAULT_MAX_USERS;
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_MAX_USERS;
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -48,6 +59,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
         idleMinutes: int(env.IDLE_MINUTES, 30),
         publicUrl,
         secureCookies: secureEnv ? secureEnv === "true" || secureEnv === "1" : secureDefault,
-        instanceStartTimeoutSeconds: int(env.INSTANCE_START_TIMEOUT, 90)
+        instanceStartTimeoutSeconds: int(env.INSTANCE_START_TIMEOUT, 90),
+        maxUsers: maxUsers(env.MAX_USERS)
     };
 }

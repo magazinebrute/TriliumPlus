@@ -102,6 +102,10 @@ export function createGateway(config: GatewayConfig): Gateway {
 
     const cookieOptions = { httpOnly: true, sameSite: "lax" as const, secure: config.secureCookies, path: "/" };
 
+    /** Accounts plus unused invites, so invites can't be handed out past the limit. */
+    const seatsTaken = () => db.countUsers() + db.listPendingInvites().length;
+    const atLimit = () => config.maxUsers > 0 && seatsTaken() >= config.maxUsers;
+
     const baseUrl = (req: Request) => config.publicUrl ?? `${req.protocol}://${req.get("host")}`;
 
     function loadSession(cookieHeader: string | undefined): Locals {
@@ -274,6 +278,10 @@ export function createGateway(config: GatewayConfig): Gateway {
             const hash = await hashPassword(password);
 
             if (kind === "invite") {
+                // The invite already holds a seat; this only bites if MAX_USERS was lowered after it was sent.
+                if (config.maxUsers > 0 && db.countUsers() >= config.maxUsers) {
+                    return res.status(409).send(views.messagePage("No room left", "This server has reached its user limit. Ask an administrator to make room, then try the link again."));
+                }
                 const user = db.db.transaction(() => {
                     if (!db.useToken(token.id_hash) || db.getUserByEmail(token.email)) return undefined;
                     return db.createUser(token.email, name, token.role, hash);
@@ -324,7 +332,7 @@ export function createGateway(config: GatewayConfig): Gateway {
 
     function adminView(req: Req, flash?: views.AdminView["flash"]): string {
         const running = new Map(instances.status().map((s) => [s.userId, { lastActivity: s.lastActivity }]));
-        return views.adminPage({ me: me(req), users: db.listUsers(), invites: db.listPendingInvites(), running, flash });
+        return views.adminPage({ me: me(req), users: db.listUsers(), invites: db.listPendingInvites(), running, maxUsers: config.maxUsers, flash });
     }
 
     plus.get("/admin", requireAdmin, (req: Req, res) => {
@@ -342,6 +350,10 @@ export function createGateway(config: GatewayConfig): Gateway {
         if (!EMAIL_PATTERN.test(email)) return res.status(400).send(adminView(req, { error: "Enter a valid email address." }));
         if (role !== "member" && !(role === "admin" && actor.role === "owner")) return res.status(403).send(adminView(req, { error: "Only the owner can invite administrators." }));
         if (db.getUserByEmail(email)) return res.status(409).send(adminView(req, { error: `${email} already has an account.` }));
+        const replacing = db.listPendingInvites().some((t) => t.email.toLowerCase() === email.toLowerCase());
+        if (!replacing && atLimit()) {
+            return res.status(409).send(adminView(req, { error: `This server allows ${config.maxUsers} users, counting disabled accounts and pending invites. Delete an account or revoke an invite first, or raise MAX_USERS.` }));
+        }
         const token = db.createToken("invite", email, role, null, actor.id, INVITE_TTL_MS);
         db.audit("invite-created", actor, { id: 0, email }, req.ip ?? null, role);
         res.send(adminView(req, { ok: `Invite created for ${email}. It expires in 72 hours.`, link: `${baseUrl(req)}/plus/invite/${token}`, linkLabel: `Invite link for ${email}` }));
