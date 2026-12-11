@@ -21,7 +21,8 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - run: pnpm install --frozen-lockfile --filter @triliumplus/gateway
+      # Skip the workspace postinstall: it prepares other apps the gateway tests never use.
+      - run: pnpm install --frozen-lockfile --filter @triliumplus/gateway --ignore-scripts
       - run: cd apps/gateway && pnpm run typecheck && pnpm exec vitest run
   image:
     if: startsWith(github.ref, 'refs/tags/plus-v') || github.event_name == 'workflow_dispatch'
